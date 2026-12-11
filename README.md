@@ -270,6 +270,18 @@ If you already have a favorite desktop or web chat app, you can point it at the 
 
 > **Tip:** Unload or stop the app's own local model first so two engines aren't competing for VRAM. Step-by-step setup, Docker networking, and fixes: **[`docs/THIRD_PARTY_UIS.md`](docs/THIRD_PARTY_UIS.md)**.
 
+### Prefix cache (`qwen4_fast_iq`)
+
+The next turn of a conversation does not re-read its history: the engine checkpoints its recurrent state at the last prefill-chunk boundary of each prompt and resumes from there, re-reading at most one chunk. Replies are bit-identical to the uncached engine. `--no-prefix-cache` turns it off; `--prefix-cache-slots N` sets the number of checkpoints (default `4`, ~73 MiB of pinned host RAM each).
+
+- **One conversation by default.** The attention KV stays in VRAM and is not copied, so a request that does not continue the conversation in VRAM (another chat, a title or summary call from the UI) starts from token 0 and the previous conversation's checkpoints are dropped.
+- **Several conversations with `--prefix-cache-ram-gib X`.** Up to `X` GiB of pinned host RAM is used to keep a copy of each conversation's KV with its checkpoint, taken just before another request overwrites it and copied back when that conversation returns. Conversations can then alternate (A, B, A, B, a title call, A, ...) and each resumes from its own checkpoint. Default `0` = off, so memory use is unchanged unless you ask. With a budget the slot default rises to `8` (about two slots per conversation: the checkpoint it resumed from and the deeper one it leaves); raise `--prefix-cache-slots` for more. The budget counts KV copies only, not the ~73 MiB per slot.
+- **Size of a kept KV**, all 10 attention layers, per token of checkpointed prefix: BF16 ≈ `20.8 KB`, INT8 ≈ `11.2 KB`, INT4 ≈ `6.1 KB`. A 131K-token conversation at INT8 is ≈ `1.4 GiB`.
+- **What causes a miss:** history that changed below the checkpoint (edited or truncated messages, a different system prompt or tool list), a conversation evicted to stay within the budget (least recently used first) or pushed out of its slot, a conversation larger than the whole budget, or a prompt of 64 tokens or fewer. A miss is only slower: the prompt is read from token 0.
+- **Still one request at a time.** The cache removes re-reading, it does not add concurrency.
+
+`tools/serve.py` passes `--prefix-cache-ram-gib`, `--prefix-cache-slots` and `--no-prefix-cache` through to the engine. Start the server with `QWEN4_LOG_CACHE=1` for a `HIT` / `MISS` line per request; totals (hits, misses, spills, restores, bytes used) are printed when the engine exits. `tools/eval_prefix_cache_interleave.py` records an interleaved two-conversation run over the HTTP API and compares recordings byte for byte.
+
 ---
 
 ## Hardware

@@ -40,7 +40,6 @@
 #include "model_format_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
-#include "prefix_cache.cuh"
 #include "sampling.cuh"
 
 using namespace q4iq;
@@ -60,6 +59,9 @@ using namespace q4iq;
         std::exit(1); \
     } \
 } while(0)
+
+// Included here, not with the other headers: its KV copies use CUDA_CHECK.
+#include "prefix_cache.cuh"
 
 static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 
@@ -358,7 +360,16 @@ struct Qwen4IQEngine {
     // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
     uint8_t* h_ple_uva      = nullptr;
     const block_iq4_nl* d_ple_tbl = nullptr;
-    int prefix_cache_slots = 4;
+    // KV cache row geometry, per token per QSA layer (see allocate_states_and_scratch and k_qsa_qkv_rope_store_kv_iq)
+    static constexpr size_t KV_INT4_PACK      = 2; // INT4 packs two values per byte
+    static constexpr size_t KV_SCALE_BLOCK    = 32; // INT8 / INT4 keep one FP16 scale per 32 values
+    static constexpr size_t KV_TOK_BYTES_BF16 = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM * sizeof(__nv_bfloat16);
+    static constexpr size_t KV_TOK_BYTES_INT8 = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM * sizeof(int8_t);
+    static constexpr size_t KV_TOK_BYTES_INT4 = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM / KV_INT4_PACK;
+    static constexpr size_t KV_SCALE_TOK_BYTES = (size_t)ATTN_KV_HEADS * (ATTN_HEAD_DIM / KV_SCALE_BLOCK) * sizeof(half);
+    static constexpr int    PREFIX_CACHE_DEFAULT_SLOTS = 4;
+    int prefix_cache_slots = PREFIX_CACHE_DEFAULT_SLOTS;
+    size_t prefix_cache_kv_budget_bytes = 0; // 0 = slots never hold KV: the cache serves one conversation
     HybridPrefixCache prefix_cache;
 
     // Global tensors
@@ -1427,7 +1438,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
-        prefix_cache.init(prefix_cache_slots, has_dflash);
+        prefix_cache.init(prefix_cache_slots, has_dflash, prefix_cache_kv_budget_bytes);
         reset_state();
         capture_graphs();
     }
@@ -1885,6 +1896,23 @@ struct Qwen4IQEngine {
         }
     }
 
+    // What the prefix cache may copy out of / back into the attention KV: rows [0, pos) of these buffers.
+    PrefixKvView prefix_kv_view() const {
+        PrefixKvView v;
+        v.d_k         = d_k_cache;
+        v.d_v         = d_v_cache;
+        v.d_k_scales  = d_k_scales;
+        v.d_v_scales  = d_v_scales;
+        v.d_idx_k_grp = d_idx_k_grp;
+        v.d_idx_k_sc  = d_idx_k_sc;
+        v.kv_tok_bytes    = (kv_mode == 0) ? KV_TOK_BYTES_BF16 : (kv_mode == 1 ? KV_TOK_BYTES_INT8 : KV_TOK_BYTES_INT4);
+        v.scale_tok_bytes = (kv_mode == 0) ? 0 : KV_SCALE_TOK_BYTES;
+        return v;
+    }
+
+    // Clears the live sequence state. Checkpoints that depend on the KV in VRAM go with it; slots that hold their own
+    // KV (--prefix-cache-ram-gib) stay, because nothing here changes the weights or the KV mode they were taken under.
+    // All four callers (init, capture_graphs, profile_step_latency, dump_logits) are of that kind.
     void reset_state() {
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -1892,7 +1920,7 @@ struct Qwen4IQEngine {
         }
         cur_pos = 0;
         df_ctx_len = 0;
-        prefix_cache.invalidate_all();
+        prefix_cache.invalidate_live();
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -2796,7 +2824,22 @@ struct Qwen4IQEngine {
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
         int N = (int)ids.size();
         int start_pos = 0;
-        int slot_idx = prefix_cache.find_best_slot(ids);
+        static const bool log_prefix_cache = (std::getenv("QWEN4_LOG_CACHE") != nullptr);
+        bool need_kv_restore = false;
+        int slot_idx = prefix_cache.find_best_slot(ids, &need_kv_restore);
+        if (prefix_cache.budget_bytes > 0) {
+            // This request is about to overwrite KV rows of the conversation now in VRAM: all of them on a miss or on
+            // a restore of another conversation, those above the checkpoint when resuming the live one. Let that
+            // conversation's deepest checkpoint take its copy first. Every KV write is ordered on `stream`
+            // (stream_aux work is joined into it, stream_copy only moves expert weights), so the copy is queued on
+            // `stream` and waited for there.
+            const PrefixKvView kv_view = prefix_kv_view();
+            const int keep_pos = (slot_idx >= 0 && !need_kv_restore) ? prefix_cache.slots[slot_idx].pos : 0;
+            prefix_cache.spill_live_kv(kv_view, stream, slot_idx, keep_pos);
+            if (slot_idx >= 0 && need_kv_restore && !prefix_cache.restore_kv(slot_idx, kv_view, stream)) {
+                slot_idx = -1;
+            }
+        }
         if (slot_idx >= 0) {
             start_pos = prefix_cache.restore_checkpoint(
                 slot_idx, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
@@ -2805,11 +2848,16 @@ struct Qwen4IQEngine {
             df_ctx_len = start_pos;
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
-            prefix_cache.invalidate_after(start_pos);
             prefix_cache.live_tokens.assign(ids.begin(), ids.begin() + start_pos);
+            prefix_cache.invalidate_after(start_pos);
         } else {
             if (prefix_cache.enabled) prefix_cache.misses++;
             reset_state();
+        }
+        if (log_prefix_cache && prefix_cache.enabled) {
+            fprintf(stderr, "[PrefixCache] %s n=%d resume_at=%d kv_restored=%d kv_bytes_used=%zu\n",
+                    (slot_idx >= 0) ? "HIT" : "MISS", N, start_pos,
+                    (slot_idx >= 0 && need_kv_restore) ? 1 : 0, prefix_cache.bytes_used);
         }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
@@ -3431,7 +3479,9 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
-    int prefix_cache_slots = 4;
+    int prefix_cache_slots = Qwen4IQEngine::PREFIX_CACHE_DEFAULT_SLOTS;
+    bool prefix_cache_slots_given = false;
+    double prefix_cache_ram_gib = 0.0;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -3467,8 +3517,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
-        else if (a == "--prefix-cache-slots") prefix_cache_slots = std::stoi(next());
-        else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
+        else if (a == "--prefix-cache-slots") { prefix_cache_slots = std::stoi(next()); prefix_cache_slots_given = true; }
+        else if (a == "--no-prefix-cache") { prefix_cache_slots = 0; prefix_cache_slots_given = true; }
+        else if (a == "--prefix-cache-ram-gib") prefix_cache_ram_gib = std::stod(next());
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
@@ -3505,7 +3556,16 @@ int main(int argc, char** argv) {
     eng.df_conf_thresh = (df_conf >= 0.0f) ? df_conf : (eng.use_tree ? 0.0f : 0.35f);
     if (eng.df_conf_thresh > 0.0f) eng.use_tree = false;
     eng.disable_wy = no_wy;
+    // Without a KV budget the cache serves one conversation and 4 slots are plenty, as before. With a budget each
+    // conversation uses about two slots (the checkpoint it resumed from and the deeper one it leaves), so the default
+    // doubles to 8, i.e. four alternating conversations; --prefix-cache-slots overrides either. Every slot costs
+    // ~73 MiB of pinned RAM on top of the budget, which counts KV copies only.
+    constexpr int    PREFIX_CACHE_SLOTS_WITH_BUDGET = 8;
+    constexpr double BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0;
+    if (!(prefix_cache_ram_gib > 0.0)) prefix_cache_ram_gib = 0.0; // negative or NaN = off
+    if (!prefix_cache_slots_given && prefix_cache_ram_gib > 0.0) prefix_cache_slots = PREFIX_CACHE_SLOTS_WITH_BUDGET;
     eng.prefix_cache_slots = prefix_cache_slots;
+    eng.prefix_cache_kv_budget_bytes = (size_t)(prefix_cache_ram_gib * BYTES_PER_GIB);
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
@@ -3605,6 +3665,7 @@ int main(int argc, char** argv) {
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
         }
+        eng.prefix_cache.print_stats(stderr);
         return 0;
     }
 
@@ -3662,5 +3723,6 @@ int main(int argc, char** argv) {
         fflush(stdout);
     }
     if (!dump_prof.empty()) eng.dump_expert_profile(dump_prof);
+    eng.prefix_cache.print_stats(stderr);
     return 0;
 }
