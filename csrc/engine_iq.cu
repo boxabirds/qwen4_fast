@@ -2599,12 +2599,15 @@ struct Qwen4IQEngine {
     // ========================================================================
     // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
     // ========================================================================
-    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr) {
+    // tap_row0: the row of d_df_taps that holds the first of the n_tok tokens (prefill commits the tail of a chunk).
+    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr,
+                            int tap_row0 = 0) {
         if (!has_dflash || n_tok <= 0) return;
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
+        const __nv_bfloat16* taps = d_df_taps + (size_t)tap_row0 * 10240;
         bool need_q8 = (n_tok <= 64);
-        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(d_df_taps, d_df_q8_10240, 10240);
-        matmul_iq(df_fc, d_df_taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
+        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(taps, d_df_q8_10240, 10240);
+        matmul_iq(df_fc, taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
         k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, st>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
@@ -2863,11 +2866,17 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
 
-        int df_win_start = std::max(0, N - DF_SLIDING_WIN);
         // Checkpoint on the last boundary this loop reaches anyway (a multiple of pf_chunk, itself a multiple of 64,
         // strictly below N). The chunks are then the same as without the cache, on a cold read and on a resumed one,
         // so the logits are the same; the price is re-reading up to one chunk on the next turn instead of up to 64 tokens.
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        // The drafter's ring holds the last DF_SLIDING_WIN positions. Without the cache, only those before the end of
+        // this prompt are written. A checkpoint also keeps the ring, for a later prompt of another length, and a row's
+        // low bits depend on which rows are committed with it. So with the cache the ring is filled from one window
+        // below the checkpoint, each chunk committing its own last DF_SLIDING_WIN rows at most: the commits below the
+        // checkpoint then do not depend on N (pf_chunk and DF_SLIDING_WIN are powers of two), and a resumed read
+        // leaves the ring a cold read of the same prompt leaves.
+        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         int p = start_pos;
         while (p < N) {
             int rem = N - p;
@@ -2879,15 +2888,10 @@ struct Qwen4IQEngine {
             forward_target_body(B, false, sparse, nullptr, p, is_last);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
-                int skip = std::max(0, df_win_start - p);
-                if (skip == 0) {
-                    dflash2_commit_ctx(B, nullptr, p);
-                } else {
-                    int df_rem = B - skip;
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_taps, d_df_taps + (size_t)skip * 10240,
-                        (size_t)df_rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                    dflash2_commit_ctx(df_rem, nullptr, p + skip);
-                }
+                // The taps are read where they are: moving them to row 0 overlapped source and destination whenever
+                // skip < B - skip, which a device-to-device copy does not allow.
+                int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
+                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
             p = cur_pos;
