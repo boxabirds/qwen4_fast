@@ -178,3 +178,7 @@ jobs:
           file ./qwen4_fast_metal
           file ./qwen4_fast_metal | grep -q "arm64"
           ls -lh ./qwen4_fast_metal
+
+      - name: Test the prefix cache bookkeeping (host only, no weights, no GPU)
+        run: |
+          make -f Makefile.metal test-prefix-cache

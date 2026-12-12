@@ -24,6 +24,7 @@
 #include "../model_format_iq.hpp"
 #include "nvme_store.hpp"
 #include "sam_lookup.hpp"
+#include "../prefix_cache_core.hpp"
 #include "shaders_embedded.hpp"
 
 using namespace q4iq;
@@ -285,6 +286,41 @@ struct Qwen4MetalEngine {
 
     int cur_pos = 0;
     int df_ctx_len = 0;
+
+    // ---- Prefix cache (csrc/prefix_cache_core.hpp) ----
+    // KV cache row geometry, per token per QSA layer (see allocate_states_and_scratch and k_qsa_qkv_rope_store_kv).
+    static constexpr size_t BF16_BYTES         = sizeof(uint16_t);
+    static constexpr size_t FP16_BYTES         = sizeof(uint16_t);
+    static constexpr size_t KV_INT4_PACK       = 2;  // INT4 packs two values per byte
+    static constexpr size_t KV_SCALE_BLOCK     = 32; // INT8 / INT4 keep one FP16 scale per 32 values
+    static constexpr size_t KV_TOK_BYTES_BF16  = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM * BF16_BYTES;
+    static constexpr size_t KV_TOK_BYTES_INT8  = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM * sizeof(int8_t);
+    static constexpr size_t KV_TOK_BYTES_INT4  = (size_t)ATTN_KV_HEADS * ATTN_HEAD_DIM / KV_INT4_PACK;
+    static constexpr size_t KV_SCALE_TOK_BYTES = (size_t)ATTN_KV_HEADS * (ATTN_HEAD_DIM / KV_SCALE_BLOCK) * FP16_BYTES;
+    static constexpr int    IDX_GROUP_TOKENS   = 4;                                // QSA compress_ratio
+    static constexpr size_t IDX_GRP_BYTES      = (size_t)IDX_HEAD_DIM * sizeof(int8_t); // pooled index key per group
+    static constexpr size_t IDX_GRP_SC_BYTES   = sizeof(float);                    // its scale
+    static constexpr int    PREFIX_CACHE_DEFAULT_SLOTS     = 4; // one conversation: its last few checkpoints
+    static constexpr int    PREFIX_CACHE_SLOTS_WITH_BUDGET = 8; // about two slots per conversation
+    // Unified memory: the KV copies come out of the same RAM the engine wires for Metal. The budget is capped at this
+    // share of what the engine leaves unwired, after the slots' own state blobs.
+    static constexpr uint64_t PREFIX_CACHE_UNWIRED_SHARE_DIV = 2;
+    static constexpr double   BYTES_PER_MIB = 1024.0 * 1024.0;
+    static constexpr double   BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0;
+
+    int    prefix_cache_slots = PREFIX_CACHE_DEFAULT_SLOTS;
+    size_t prefix_cache_kv_budget_bytes = 0; // 0 = slots never hold KV: the cache serves one conversation
+    bool   log_prefix_cache = false;         // QWEN4_LOG_CACHE: one HIT / MISS line per request on stderr
+    q4pc::PrefixCacheCore<q4pc::SharedMemory> prefix_cache;
+    // `contents` of the KV buffers, in the shape q4pc::KvView wants. Filled once by init_prefix_cache().
+    void* pc_k[NUM_QSA_LAYERS]{};
+    void* pc_v[NUM_QSA_LAYERS]{};
+    void* pc_k_scales[NUM_QSA_LAYERS]{};
+    void* pc_v_scales[NUM_QSA_LAYERS]{};
+    void* pc_idx_k_grp[NUM_QSA_LAYERS]{};
+    void* pc_idx_k_sc[NUM_QSA_LAYERS]{};
+    q4pc::KvView pc_kv_view;
+
     int static_experts = 0;
     int total_experts = NUM_LAYERS * NUM_EXPERTS;
     double accum_gpu_sec = 0.0;
@@ -920,8 +956,105 @@ struct Qwen4MetalEngine {
                         max_seq, kv_str, total_wired_bytes / 1073741824.0,
                         rec_ws_bytes / 1073741824.0, hw_mem_bytes / 1073741824.0);
 
+            init_prefix_cache();
             reset_state();
         }
+    }
+
+    // ========================================================================
+    // Prefix cache wiring. Every buffer below is a shared-storage MTLBuffer and every command buffer in this file is
+    // committed through commit_and_wait(), so between calls into Metal the GPU is idle and `contents` is current:
+    // a checkpoint, a spill and a restore are plain memcpy (q4pc::SharedMemory).
+    // ========================================================================
+    void init_prefix_cache() {
+        const size_t kv_tok_bytes    = (kv_mode == 0) ? KV_TOK_BYTES_BF16 : (kv_mode == 1 ? KV_TOK_BYTES_INT8 : KV_TOK_BYTES_INT4);
+        const size_t scale_tok_bytes = (kv_mode == 0) ? 0 : KV_SCALE_TOK_BYTES;
+        if (prefix_cache_slots <= 0) {
+            std::printf("[Metal] Prefix cache: off (--no-prefix-cache)\n");
+            return;
+        }
+        // The cache copies `tokens * bytes-per-token` out of these buffers: refuse to run if the geometry above ever
+        // stops matching what allocate_states_and_scratch() allocated.
+        // A checkpoint falls on a multiple of pf_chunk: it must also fall on an index-group boundary, and (for the
+        // drafter's ring, see prefill) pf_chunk must divide the drafter's window.
+        bool geometry_ok = (pf_chunk % IDX_GROUP_TOKENS == 0) && (DF_SLIDING_WIN % pf_chunk == 0);
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            geometry_ok = geometry_ok
+                && b_k_cache[q].length >= (size_t)max_seq * kv_tok_bytes
+                && b_v_cache[q].length >= (size_t)max_seq * kv_tok_bytes
+                && b_k_scales[q].length >= (size_t)max_seq * scale_tok_bytes
+                && b_v_scales[q].length >= (size_t)max_seq * scale_tok_bytes
+                && b_idx_k_grp[q].length >= (size_t)(max_seq / IDX_GROUP_TOKENS) * IDX_GRP_BYTES
+                && b_idx_k_sc[q].length >= (size_t)(max_seq / IDX_GROUP_TOKENS) * IDX_GRP_SC_BYTES;
+        }
+        if (!geometry_ok) {
+            std::fprintf(stderr, "[Metal] WARNING: prefix cache disabled: the KV buffer sizes or the prefill chunk do not match its layout.\n");
+            prefix_cache_slots = 0;
+            return;
+        }
+
+        // The recurrent state a checkpoint carries. KV rows, index groups and the scratch buffers are not in it.
+        std::vector<q4pc::StateRegion> state;
+        auto add = [&](id<MTLBuffer> b) { state.push_back({b.contents, (size_t)b.length}); };
+        for (int i = 0; i < 30; ++i) add(b_gdn_state[i]);
+        for (int i = 0; i < 30; ++i) add(b_gdn_conv_state[i]);
+        add(b_ple_conv_state);
+        state.push_back({ple_store.prev_toks, sizeof(ple_store.prev_toks)}); // the PLE n-gram context (CPU side)
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) add(b_idx_tail[q]);
+        if (has_dflash) {
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) add(b_df_k_cache[l]);
+            for (int l = 0; l < DF_NUM_LAYERS; ++l) add(b_df_v_cache[l]);
+        }
+        size_t blob_bytes = 0;
+        for (const auto& r : state) blob_bytes += r.bytes;
+
+        // Cap the KV budget: half of the RAM the engine has left unwired, after the slots' own blobs.
+        size_t budget = prefix_cache_kv_budget_bytes;
+        if (budget > 0) {
+            const uint64_t unwired = (hw_mem_bytes > total_wired_bytes) ? (hw_mem_bytes - total_wired_bytes) : 0;
+            const uint64_t blobs = (uint64_t)prefix_cache_slots * blob_bytes;
+            const uint64_t share = unwired / PREFIX_CACHE_UNWIRED_SHARE_DIV;
+            const uint64_t cap = (share > blobs) ? (share - blobs) : 0;
+            if ((uint64_t)budget > cap) {
+                std::fprintf(stderr, "[Metal] WARNING: --prefix-cache-ram-gib %.2f exceeds what this Mac can spare; capped to %.2f GiB "
+                                     "(half of the %.2f GiB not wired for Metal, minus %.2f GiB of checkpoint slots).\n",
+                             (double)budget / BYTES_PER_GIB, (double)cap / BYTES_PER_GIB,
+                             (double)unwired / BYTES_PER_GIB, (double)blobs / BYTES_PER_GIB);
+                budget = (size_t)cap;
+            }
+        }
+
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            pc_k[q]         = b_k_cache[q].contents;
+            pc_v[q]         = b_v_cache[q].contents;
+            pc_k_scales[q]  = b_k_scales[q].contents;
+            pc_v_scales[q]  = b_v_scales[q].contents;
+            pc_idx_k_grp[q] = b_idx_k_grp[q].contents;
+            pc_idx_k_sc[q]  = b_idx_k_sc[q].contents;
+        }
+        pc_kv_view.n_layers         = NUM_QSA_LAYERS;
+        pc_kv_view.k                = pc_k;
+        pc_kv_view.v                = pc_v;
+        pc_kv_view.k_scales         = pc_k_scales;
+        pc_kv_view.v_scales         = pc_v_scales;
+        pc_kv_view.idx_k_grp        = pc_idx_k_grp;
+        pc_kv_view.idx_k_sc         = pc_idx_k_sc;
+        pc_kv_view.kv_tok_bytes     = kv_tok_bytes;
+        pc_kv_view.scale_tok_bytes  = scale_tok_bytes;
+        pc_kv_view.idx_grp_bytes    = IDX_GRP_BYTES;
+        pc_kv_view.idx_sc_bytes     = IDX_GRP_SC_BYTES;
+        pc_kv_view.idx_group_tokens = IDX_GROUP_TOKENS;
+
+        prefix_cache.init(prefix_cache_slots, budget, pf_chunk, state);
+        log_prefix_cache = (std::getenv("QWEN4_LOG_CACHE") != nullptr);
+        const size_t kv_per_tok = (size_t)NUM_QSA_LAYERS
+            * (2 * kv_tok_bytes + 2 * scale_tok_bytes + (IDX_GRP_BYTES + IDX_GRP_SC_BYTES) / IDX_GROUP_TOKENS);
+        std::printf("[Metal] Prefix cache: %d slots x %.1f MiB host RAM (allocated on first use) | checkpoint every %d tokens | "
+                    "KV budget %.2f GiB (%s; %.1f KiB per kept token)\n",
+                    prefix_cache_slots, (double)blob_bytes / BYTES_PER_MIB, pf_chunk,
+                    (double)budget / BYTES_PER_GIB,
+                    (budget > 0) ? "conversations can alternate" : "off: one conversation at a time",
+                    (double)kv_per_tok / 1024.0);
     }
 
     void allocate_states_and_scratch() {
@@ -1077,9 +1210,12 @@ struct Qwen4MetalEngine {
         }
     }
 
+    // Clears the live sequence state. Checkpoints that depend on the live KV go with it; slots that hold their own KV
+    // (--prefix-cache-ram-gib) stay, because nothing here changes the weights or the KV mode they were taken under.
     void reset_state() {
         cur_pos = 0;
         df_ctx_len = 0;
+        prefix_cache.invalidate_live();
         ple_store.reset();
         std::memset(b_ple_conv_state.contents, 0, b_ple_conv_state.length);
         for (int i = 0; i < 30; ++i) {
@@ -1743,17 +1879,42 @@ struct Qwen4MetalEngine {
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids) {
-        reset_state();
         int N = (int)ids.size();
-        int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
+        // Resume from the deepest checkpoint whose tokens are a prefix of this prompt, or start from zero. The GPU is
+        // idle here (the previous request's last command buffer was waited for), so the cache may memcpy.
+        // A hit restores the GDN, PLE, index-tail and drafter state as they were after exactly start_pos tokens; the
+        // KV rows and index groups below start_pos are already in place (or were just copied back). Since start_pos
+        // is a multiple of pf_chunk, the loop below runs the same chunks with the same kernels as a cold read.
+        const auto resume = prefix_cache.begin_request(ids, pc_kv_view);
+        const int start_pos = resume.start_pos;
+        if (resume.slot >= 0) {
+            cur_pos = start_pos;
+            df_ctx_len = start_pos;
+        } else {
+            reset_state();
+        }
+        if (log_prefix_cache && prefix_cache.enabled) {
+            std::fprintf(stderr, "[PrefixCache] %s n=%d resume_at=%d kv_restored=%d kv_bytes_used=%zu\n",
+                         (resume.slot >= 0) ? "HIT" : "MISS", N, start_pos,
+                         resume.kv_restored ? 1 : 0, prefix_cache.bytes_used);
+        }
+        // Checkpoint on the last boundary this loop reaches anyway (a multiple of pf_chunk strictly below N).
+        const int ckpt_target = prefix_cache.checkpoint_target(N);
+        // The drafter's ring holds the last DF_SLIDING_WIN positions. Without the cache only those below the end of
+        // this prompt are written. A checkpoint keeps the ring too, for a later prompt of another length, so with the
+        // cache the ring is filled from one window below the checkpoint: every commit below the checkpoint is then a
+        // whole chunk whatever N is (pf_chunk divides DF_SLIDING_WIN, checked in init_prefix_cache), the ring a
+        // checkpoint holds depends on its position alone, and a resumed read leaves the ring that a cold read of the
+        // same prompt leaves. At most one chunk more of drafter rows is written than without the cache.
+        const int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
             forward_target(ids.data() + p, B, false, sparse, p, is_last);
             if (has_dflash && p + B > df_win_start) {
                 @autoreleasepool {
-                    int skip = std::max(0, df_win_start - p);
+                    int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN}); // a chunk commits its last window at most
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     encode_dflash2_commit_ctx(enc, B - skip, (size_t)skip, p + skip);
@@ -1763,7 +1924,11 @@ struct Qwen4MetalEngine {
                 }
             }
             cur_pos = p + B;
+            if (cur_pos == ckpt_target && cur_pos > start_pos) {
+                prefix_cache.save_checkpoint(cur_pos, ids.data());
+            }
         }
+        prefix_cache.set_live(ids);
         return reinterpret_cast<const int64_t*>(b_out_ids.contents)[0];
     }
 
@@ -1787,6 +1952,7 @@ struct Qwen4MetalEngine {
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
             bool sparse = (cur_pos + 1 > 2051);
             forward_target(&tok, 1, false, sparse, cur_pos, true);
+            prefix_cache.push_live(tok); // the token just fed now has its KV row at cur_pos
             tok = reinterpret_cast<const int64_t*>(b_out_ids.contents)[0];
             cur_pos += 1;
             out.push_back(tok);
@@ -1876,6 +2042,8 @@ struct Qwen4MetalEngine {
             }
 
             commit_verify_state(draft_blk, n_acc, cur_pos);
+            // Only the accepted tokens are part of the live sequence; rows the verify pass wrote above them are scratch.
+            for (int k = 0; k < n_acc; ++k) prefix_cache.push_live(draft_blk[k]);
             cur_pos += n_acc;
             if (has_dflash) df_ctx_len = cur_pos;
             steps++;
@@ -2159,6 +2327,9 @@ int main(int argc, char** argv) {
     float cvec_scale = 1.0f;
     bool profile_step = false;
     bool serve_stdin = false;
+    int prefix_cache_slots = Qwen4MetalEngine::PREFIX_CACHE_DEFAULT_SLOTS;
+    bool prefix_cache_slots_given = false;
+    double prefix_cache_ram_gib = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2185,6 +2356,9 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve-mb") reserve_mb   = std::stoi(next());
         else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
         else if (a == "--cold-lru-slots")  cold_lru_slots = std::stoi(next());
+        else if (a == "--prefix-cache-slots") { prefix_cache_slots = std::stoi(next()); prefix_cache_slots_given = true; }
+        else if (a == "--no-prefix-cache") { prefix_cache_slots = 0; prefix_cache_slots_given = true; }
+        else if (a == "--prefix-cache-ram-gib") prefix_cache_ram_gib = std::stod(next());
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
@@ -2197,6 +2371,12 @@ int main(int argc, char** argv) {
     Qwen4MetalEngine eng;
     eng.df_vocab_limit = df_vocab;
     eng.cold_lru_slots_opt = cold_lru_slots;
+    // 4 slots for one conversation; with a KV budget each conversation uses about
+    // two slots (the checkpoint it resumed from and the deeper one it leaves), so the default doubles.
+    if (!(prefix_cache_ram_gib > 0.0)) prefix_cache_ram_gib = 0.0; // negative or NaN = off
+    if (!prefix_cache_slots_given && prefix_cache_ram_gib > 0.0) prefix_cache_slots = Qwen4MetalEngine::PREFIX_CACHE_SLOTS_WITH_BUDGET;
+    eng.prefix_cache_slots = prefix_cache_slots;
+    eng.prefix_cache_kv_budget_bytes = (size_t)(prefix_cache_ram_gib * Qwen4MetalEngine::BYTES_PER_GIB);
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, reserve_mb, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
@@ -2252,6 +2432,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         eng.flush_binary_archive();
+        eng.prefix_cache.print_stats(stderr);
         return 0;
     }
 
@@ -2313,5 +2494,6 @@ int main(int argc, char** argv) {
     eng.flush_binary_archive();
     eng.print_nvme_stats(now_sec() - run_t0);
     if (!dump_prof.empty()) eng.dump_expert_profile(dump_prof);
+    eng.prefix_cache.print_stats(stderr);
     return 0;
 }

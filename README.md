@@ -270,6 +270,18 @@ If you already have a favorite desktop or web chat app, you can point it at the 
 
 > **Tip:** Unload or stop the app's own local model first so two engines aren't competing for VRAM. Step-by-step setup, Docker networking, and fixes: **[`docs/THIRD_PARTY_UIS.md`](docs/THIRD_PARTY_UIS.md)**.
 
+### Prefix cache on Apple Silicon (`qwen4_fast_metal`)
+
+The next turn of a conversation does not re-read its history: the Metal engine checkpoints its recurrent state at the last prefill-chunk boundary of each prompt and resumes from there, re-reading at most one chunk (`128` tokens; `64` on Macs under 20 GB). Greedy replies are byte-identical to the engine with the cache off. `--no-prefix-cache` turns it off; `--prefix-cache-slots N` sets the number of checkpoints (default `4`, ~73 MiB of host RAM each, allocated when first used).
+
+- **One conversation by default.** The attention KV stays where it is and is not copied, so a request that does not continue the conversation in memory (another chat, a title or summary call from the UI) starts from token 0 and the previous conversation's checkpoints are dropped.
+- **Several conversations with `--prefix-cache-ram-gib X`.** Up to `X` GiB of host RAM keeps a copy of each conversation's KV with its checkpoint, taken just before another request overwrites it and copied back when that conversation returns. Default `0` = off, so memory use is unchanged unless you ask. With a budget the slot default rises to `8`. Memory is unified, so the budget is capped at half of the RAM the engine has not wired for Metal, minus the slots (a warning says so).
+- **Size of a kept KV**, all 10 attention layers, per token of checkpointed prefix: BF16 ≈ `20.8 KB`, INT8 ≈ `11.2 KB`, INT4 ≈ `6.1 KB`.
+- **What causes a miss:** history that changed below the checkpoint (edited or truncated messages, a different system prompt or tool list), a conversation evicted to stay within the budget (least recently used first) or pushed out of its slot, or a prompt of 64 tokens or fewer. A miss is only slower: the prompt is read from token 0.
+- **Still one request at a time.** The cache removes re-reading, it does not add concurrency.
+
+`tools/serve.py` passes `--prefix-cache-ram-gib`, `--prefix-cache-slots` and `--no-prefix-cache` through to `qwen4_fast_metal`. Start the server with `QWEN4_LOG_CACHE=1` for a `HIT` / `MISS` line per request; totals are printed when the engine exits. `tools/eval_prefix_cache_interleave.py` records an interleaved two-conversation run over the HTTP API and compares recordings byte for byte (pass `--tokens-a` / `--tokens-b` to fit the window: its defaults need `--max-seq 131072`). `make -f Makefile.metal test-prefix-cache` runs the cache's bookkeeping against fake buffers, without weights or a GPU.
+
 ---
 
 ## Hardware

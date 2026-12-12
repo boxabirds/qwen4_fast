@@ -7,7 +7,9 @@ TARGET   := qwen4_fast_metal
 EMBED_H  := csrc/metal/shaders_embedded.hpp
 SHADERS  := csrc/metal/ggml_iq_tables_metal.h csrc/metal/kernels_iq.metal
 
-.PHONY: all clean
+TEST_PC  := test_prefix_cache_host
+
+.PHONY: all clean test-prefix-cache
 
 all: $(TARGET)
 
@@ -19,9 +21,17 @@ $(EMBED_H): $(SHADERS)
 	  printf ')METAL_SRC";\n'; \
 	} > $@
 
-$(TARGET): csrc/metal/engine_metal.mm csrc/metal/nvme_store.hpp csrc/model_format_iq.hpp $(EMBED_H)
+$(TARGET): csrc/metal/engine_metal.mm csrc/metal/nvme_store.hpp csrc/model_format_iq.hpp csrc/prefix_cache_core.hpp $(EMBED_H)
 	@echo "[CXX] $@"
 	$(CXX) $(CXXFLAGS) csrc/metal/engine_metal.mm $(LDFLAGS) -o $@
 
+# Host-side test of the prefix cache bookkeeping (no weights, no GPU): fake buffers, cold read vs cached run.
+$(TEST_PC): tools/test_prefix_cache_host.cpp csrc/prefix_cache_core.hpp
+	@echo "[CXX] $@"
+	$(CXX) -O2 -std=c++17 -Wall -Wextra tools/test_prefix_cache_host.cpp -o $@
+
+test-prefix-cache: $(TEST_PC)
+	./$(TEST_PC)
+
 clean:
-	rm -f $(TARGET) $(EMBED_H)
+	rm -f $(TARGET) $(EMBED_H) $(TEST_PC)

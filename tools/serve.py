@@ -218,6 +218,22 @@ def _exe(path: Path) -> Path:
     return path
 
 
+def prefix_cache_flags(
+    prefix_cache_ram_gib: Optional[float],
+    prefix_cache_slots: Optional[int],
+    no_prefix_cache: bool,
+) -> List[str]:
+    """Engine flags for the prefix cache. Empty unless the user asked for something, so default commands are unchanged."""
+    flags: List[str] = []
+    if no_prefix_cache:
+        return ["--no-prefix-cache"]
+    if prefix_cache_slots is not None:
+        flags.extend(["--prefix-cache-slots", str(int(prefix_cache_slots))])
+    if prefix_cache_ram_gib is not None:
+        flags.extend(["--prefix-cache-ram-gib", f"{float(prefix_cache_ram_gib):g}"])
+    return flags
+
+
 def build_default_engine_cmd(
     repo_root: Path,
     models_dir: Path,
@@ -226,6 +242,9 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    prefix_cache_ram_gib: Optional[float] = None,
+    prefix_cache_slots: Optional[int] = None,
+    no_prefix_cache: bool = False,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     if sys.platform == "darwin" or track == "metal":
@@ -244,6 +263,8 @@ def build_default_engine_cmd(
             "--kv", kv,
             "--serve-stdin",
         ]
+        # Only qwen4_fast_metal has a prefix cache today; the CUDA engines are not given these flags.
+        cmd.extend(prefix_cache_flags(prefix_cache_ram_gib, prefix_cache_slots, no_prefix_cache))
         prof = expert_profile
         if not prof:
             cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -2443,6 +2464,9 @@ def main() -> None:
     ap.add_argument("--default-temp", type=float, default=None, help="Override default sampling temperature when omitted by client (default: Qwen4 official 1.0 thinking / 0.7 non-thinking)")
     ap.add_argument("--default-top-p", type=float, default=0.95, help="Default top_p when omitted by client (Qwen4 official: 0.95)")
     ap.add_argument("--default-top-k", type=int, default=20, help="Default top_k when omitted by client (Qwen4 official: 20)")
+    ap.add_argument("--prefix-cache-ram-gib", type=float, default=None, help="Host RAM (GiB) the prefix cache may use to keep each conversation's attention KV, so several conversations can alternate and each resume from its own checkpoint (qwen4_fast_metal only; capped against unified memory; default: engine default 0 = one conversation)")
+    ap.add_argument("--prefix-cache-slots", type=int, default=None, help="Prefix cache checkpoint slots, ~73 MiB host RAM each (qwen4_fast_metal only; default: engine default, 4, or 8 with --prefix-cache-ram-gib)")
+    ap.add_argument("--no-prefix-cache", action="store_true", help="Disable the prefix cache (qwen4_fast_metal only): every request is read from its first token")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
@@ -2491,6 +2515,9 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            prefix_cache_ram_gib=args.prefix_cache_ram_gib,
+            prefix_cache_slots=args.prefix_cache_slots,
+            no_prefix_cache=args.no_prefix_cache,
         )
 
     eff_max_seq = 65536

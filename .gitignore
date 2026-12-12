@@ -7,6 +7,7 @@
 qwen4_fast
 qwen4_fast_iq
 qwen4_fast_metal
+test_prefix_cache_host
 csrc/metal/shaders_embedded.hpp
 *.o
 *.so
